@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#04100d">
+<title>Undertow — a fluid you can touch</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { height:100%; overflow:hidden; background:#04100d; }
+  body {
+    font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color:#dcebe6; height:100dvh; display:flex; flex-direction:column;
+    -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  #stage { position:relative; flex:1 1 auto; min-height:0; }
+  #view { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:crosshair; }
+  header {
+    position:absolute; top:0; left:0; right:0; z-index:5;
+    display:flex; align-items:flex-start; justify-content:space-between;
+    padding:calc(10px + env(safe-area-inset-top)) 14px 0 14px; pointer-events:none;
+  }
+  .brand h1 { font-size:19px; letter-spacing:.34em; font-weight:700; color:#eafff8; text-shadow:0 0 14px rgba(47,191,154,.55); }
+  .brand p { font-size:10.5px; letter-spacing:.14em; text-transform:uppercase; color:rgba(220,235,230,.62); margin-top:3px; }
+  #palettes { display:flex; gap:9px; pointer-events:auto; padding-top:2px; }
+  .pal {
+    width:26px; height:26px; border-radius:50%; border:2px solid rgba(255,255,255,.22);
+    cursor:pointer; padding:0; flex:0 0 auto; transition:transform .15s ease, border-color .15s ease;
+  }
+  .pal:active { transform:scale(.9); }
+  .pal.on { border-color:#fff; transform:scale(1.12); box-shadow:0 0 12px rgba(255,255,255,.35); }
+  #hint {
+    position:absolute; left:50%; bottom:14px; transform:translateX(-50%); z-index:4; pointer-events:none;
+    font-size:11.5px; letter-spacing:.12em; text-transform:uppercase; color:rgba(235,250,246,.75);
+    background:rgba(0,0,0,.32); border:1px solid rgba(255,255,255,.12); border-radius:999px; padding:7px 14px;
+    backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); white-space:nowrap;
+    transition:opacity 1.2s ease;
+  }
+  #hint.gone { opacity:0; }
+  #toolbar {
+    flex:0 0 auto; z-index:6; background:rgba(6,14,13,.88);
+    border-top:1px solid rgba(120,220,190,.16);
+    backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+    padding:10px 12px; padding-bottom:max(34px, calc(10px + env(safe-area-inset-bottom)));
+  }
+  .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .row + .row { margin-top:9px; }
+  button.act {
+    appearance:none; border:1px solid rgba(140,230,200,.28); background:rgba(20,40,36,.85); color:#dff5ee;
+    font-size:12.5px; font-weight:600; letter-spacing:.04em; border-radius:999px; padding:8px 14px; cursor:pointer;
+    transition:background .15s ease, border-color .15s ease, transform .1s ease;
+  }
+  button.act:active { transform:scale(.94); }
+  button.act.on { background:#2fbf9a; border-color:#2fbf9a; color:#04241c; }
+  .slider { display:flex; align-items:center; gap:8px; flex:1 1 140px; min-width:130px; }
+  .slider label { font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; color:rgba(220,235,230,.66); white-space:nowrap; }
+  .slider input[type=range] { flex:1; accent-color:#2fbf9a; height:22px; cursor:pointer; }
+  .credit { margin-left:auto; font-size:9.5px; letter-spacing:.08em; color:rgba(220,235,230,.42); text-transform:uppercase; white-space:nowrap; }
+  #fps { font-size:10px; color:rgba(220,235,230,.45); letter-spacing:.08em; min-width:64px; }
+  @media (max-width:480px){ .credit{ display:none; } .brand h1{ font-size:16px; } }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <header>
+      <div class="brand">
+        <h1>UNDERTOW</h1>
+        <p>Real-time fluid simulation</p>
+      </div>
+      <div id="palettes" role="group" aria-label="Palette"></div>
+    </header>
+    <div id="hint">Drag to stir &middot; hold still for a geyser</div>
+  </div>
+  <div id="toolbar">
+    <div class="row">
+      <button class="act" id="btnPulse" type="button">&#10022; Pulse</button>
+      <button class="act" id="btnRain" type="button">Rain</button>
+      <button class="act" id="btnPause" type="button">Pause</button>
+      <button class="act" id="btnClear" type="button">Clear</button>
+      <button class="act" id="btnExport" type="button">Export PNG</button>
+      <span id="fps"></span>
+      <span class="credit">A Jade Static Builds project, built with Muse</span>
+    </div>
+    <div class="row">
+      <div class="slider"><label for="visc">Viscosity</label><input type="range" id="visc" min="0" max="100" value="22"></div>
+      <div class="slider"><label for="fade">Fade</label><input type="range" id="fade" min="0" max="100" value="38"></div>
+    </div>
+  </div>
+
+<script>
+'use strict';
+/*__SOLVER_CORE_START__*/
+/*
+ * Undertow solver core — a genuine stable-fluid solver (Jos Stam, "Stable Fluids", 1999).
+ * Semi-Lagrangian advection + pressure projection keeps the velocity field
+ * divergence-free (incompressible Navier-Stokes, minus optional diffusion).
+ * Pure JS, no DOM: this section is extracted and smoke-tested headlessly.
+ * Grid: interior cells 1..w x 1..h inside a (w+2)x(h+2) padded array.
+ * Velocity units: grid-widths per second (advect scales by dt*w, dt*h).
+ * Coordinates are screen-style: +x right, +y down. v<0 rises.
+ */
+class FluidSim {
+  constructor(w, h) {
+    this.w = w; this.h = h; this.W = w + 2;
+    const n = this.W * (h + 2);
+    this.u  = new Float32Array(n); this.v  = new Float32Array(n);
+    this.u0 = new Float32Array(n); this.v0 = new Float32Array(n);
+    this.dr = new Float32Array(n); this.dg = new Float32Array(n); this.db = new Float32Array(n);
+    this.dyeTmp = new Float32Array(n);
+    this.curl = new Float32Array(n);
+    this.iter = 20;          // pressure-solve iterations
+    this.velDiss = 0.999;    // velocity dissipation per step (viscosity feel)
+    this.dyeDiss = 0.996;    // dye dissipation per step (fade)
+    this.smoothPasses = 0;   // velocity blur passes (extra viscosity)
+    this.vorticity = 0;      // vorticity-confinement strength, 0 = off
+    this.maxVel = 9;         // hard stability clamp
+  }
+  idx(x, y) { return x + this.W * y; }
+
+  setBnd(b, x) {
+    const w = this.w, h = this.h, W = this.W;
+    for (let i = 1; i <= w; i++) {
+      x[i] = (b === 2 ? -x[i + W] : x[i + W]);                       // bottom wall
+      x[i + (h + 1) * W] = (b === 2 ? -x[i + h * W] : x[i + h * W]); // top wall
+    }
+    for (let j = 1; j <= h; j++) {
+      x[j * W] = (b === 1 ? -x[1 + j * W] : x[1 + j * W]);                 // left wall
+      x[w + 1 + j * W] = (b === 1 ? -x[w + j * W] : x[w + j * W]);         // right wall
+    }
+    x[0] = 0.5 * (x[1] + x[W]);
+    x[(h + 1) * W] = 0.5 * (x[1 + (h + 1) * W] + x[h * W]);
+    x[w + 1] = 0.5 * (x[w] + x[w + 1 + W]);
+    x[w + 1 + (h + 1) * W] = 0.5 * (x[w + (h + 1) * W] + x[(w + 1) + h * W]);
+  }
+
+  advect(b, d, d0, u, v, dt) {
+    const w = this.w, h = this.h, W = this.W;
+    const dtx = dt * w, dty = dt * h;
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        let x = i - dtx * u[id];
+        let y = j - dty * v[id];
+        if (x < 0.5) x = 0.5; else if (x > w + 0.5) x = w + 0.5;
+        if (y < 0.5) y = 0.5; else if (y > h + 0.5) y = h + 0.5;
+        const i0 = x | 0, j0 = y | 0;
+        const s1 = x - i0, s0 = 1 - s1, t1 = y - j0, t0 = 1 - t1;
+        const a = j0 * W + i0;
+        d[id] = s0 * (t0 * d0[a] + t1 * d0[a + W]) + s1 * (t0 * d0[a + 1] + t1 * d0[a + W + 1]);
+      }
+    }
+    this.setBnd(b, d);
+  }
+
+  project(u, v, p, div) {
+    const w = this.w, h = this.h, W = this.W;
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        div[id] = -0.5 * (u[id + 1] - u[id - 1] + v[id + W] - v[id - W]);
+        p[id] = 0;
+      }
+    }
+    this.setBnd(0, div); this.setBnd(0, p);
+    for (let k = 0; k < this.iter; k++) {
+      for (let j = 1; j <= h; j++) {
+        const row = j * W;
+        for (let i = 1; i <= w; i++) {
+          const id = row + i;
+          p[id] = (div[id] + p[id - 1] + p[id + 1] + p[id - W] + p[id + W]) * 0.25;
+        }
+      }
+      this.setBnd(0, p);
+    }
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        u[id] -= 0.5 * (p[id + 1] - p[id - 1]);
+        v[id] -= 0.5 * (p[id + W] - p[id - W]);
+      }
+    }
+    this.setBnd(1, u); this.setBnd(2, v);
+  }
+
+  applyVorticity(dt, eps) {
+    const w = this.w, h = this.h, W = this.W, curl = this.curl;
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        curl[id] = 0.5 * ((this.v[id + 1] - this.v[id - 1]) - (this.u[id + W] - this.u[id - W]));
+      }
+    }
+    const f = eps * dt * 60;
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        const gx = 0.5 * (Math.abs(curl[id + 1]) - Math.abs(curl[id - 1]));
+        const gy = 0.5 * (Math.abs(curl[id + W]) - Math.abs(curl[id - W]));
+        const len = Math.sqrt(gx * gx + gy * gy) + 1e-5;
+        const c = curl[id];
+        this.u[id] += f * (gy / len) * c;
+        this.v[id] -= f * (gx / len) * c;
+      }
+    }
+  }
+
+  smoothVelocity() {
+    const w = this.w, h = this.h, W = this.W;
+    this.u0.set(this.u); this.v0.set(this.v);
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        this.u[id] = (2 * this.u0[id] + this.u0[id - 1] + this.u0[id + 1] + this.u0[id - W] + this.u0[id + W]) / 6;
+        this.v[id] = (2 * this.v0[id] + this.v0[id - 1] + this.v0[id + 1] + this.v0[id - W] + this.v0[id + W]) / 6;
+      }
+    }
+    this.setBnd(1, this.u); this.setBnd(2, this.v);
+  }
+
+  // Gaussian splat of force and/or dye colour [r,g,b] at cell coords (x,y).
+  splat(x, y, fx, fy, radius, dye) {
+    const w = this.w, h = this.h, W = this.W;
+    const x0 = Math.max(1, Math.floor(x - radius)), x1 = Math.min(w, Math.ceil(x + radius));
+    const y0 = Math.max(1, Math.floor(y - radius)), y1 = Math.min(h, Math.ceil(y + radius));
+    const r2 = radius * radius, inv = 1 / (r2 * 0.5);
+    for (let j = y0; j <= y1; j++) {
+      const row = j * W;
+      for (let i = x0; i <= x1; i++) {
+        const dx = i - x, dy = j - y, d2 = dx * dx + dy * dy;
+        if (d2 > r2) continue;
+        const fall = Math.exp(-d2 * inv);
+        const id = row + i;
+        if (fx || fy) { this.u[id] += fx * fall; this.v[id] += fy * fall; }
+        if (dye) { this.dr[id] += dye[0] * fall; this.dg[id] += dye[1] * fall; this.db[id] += dye[2] * fall; }
+      }
+    }
+  }
+
+  radialBurst(cx, cy, power, radius, dye) {
+    const w = this.w, h = this.h, W = this.W;
+    const x0 = Math.max(1, Math.floor(cx - radius)), x1 = Math.min(w, Math.ceil(cx + radius));
+    const y0 = Math.max(1, Math.floor(cy - radius)), y1 = Math.min(h, Math.ceil(cy + radius));
+    for (let j = y0; j <= y1; j++) {
+      const row = j * W;
+      for (let i = x0; i <= x1; i++) {
+        const dx = i - cx, dy = j - cy;
+        const dist = Math.sqrt(dx * dx + dy * dy) + 1e-4;
+        if (dist > radius) continue;
+        const fall = 1 - dist / radius, id = row + i;
+        const s = power * fall * fall;
+        this.u[id] += (dx / dist) * s;
+        this.v[id] += (dy / dist) * s;
+        if (dye) { this.dr[id] += dye[0] * fall * 0.6; this.dg[id] += dye[1] * fall * 0.6; this.db[id] += dye[2] * fall * 0.6; }
+      }
+    }
+  }
+
+  step(dt) {
+    if (this.vorticity > 0) this.applyVorticity(dt, this.vorticity);
+    for (let k = 0; k < this.smoothPasses; k++) this.smoothVelocity();
+    // Advect velocity (semi-Lagrangian, self-advected), then project.
+    this.u0.set(this.u); this.v0.set(this.v);
+    this.advect(1, this.u, this.u0, this.u0, this.v0, dt);
+    this.advect(2, this.v, this.v0, this.u0, this.v0, dt);
+    this.project(this.u, this.v, this.u0, this.v0);
+    // Advect dye channels through the new velocity field.
+    this.dyeTmp.set(this.dr); this.advect(0, this.dr, this.dyeTmp, this.u, this.v, dt);
+    this.dyeTmp.set(this.dg); this.advect(0, this.dg, this.dyeTmp, this.u, this.v, dt);
+    this.dyeTmp.set(this.db); this.advect(0, this.db, this.dyeTmp, this.u, this.v, dt);
+    // Dissipate + clamp (stability guard).
+    const vd = this.velDiss, dd = this.dyeDiss, mv = this.maxVel;
+    const u = this.u, v = this.v, dr = this.dr, dg = this.dg, db = this.db;
+    for (let n = 0; n < u.length; n++) {
+      let uu = u[n] * vd, vv = v[n] * vd;
+      if (uu > mv) uu = mv; else if (uu < -mv) uu = -mv;
+      if (vv > mv) vv = mv; else if (vv < -mv) vv = -mv;
+      u[n] = uu; v[n] = vv;
+      dr[n] *= dd; dg[n] *= dd; db[n] *= dd;
+    }
+  }
+
+  clearDye() { this.dr.fill(0); this.dg.fill(0); this.db.fill(0); }
+  clearAll() { this.clearDye(); this.u.fill(0); this.v.fill(0); }
+
+  dyeMass() {
+    let s = 0;
+    for (let n = 0; n < this.dr.length; n++) s += this.dr[n] + this.dg[n] + this.db[n];
+    return s;
+  }
+  maxSpeed() {
+    let m = 0;
+    for (let n = 0; n < this.u.length; n++) {
+      const s = this.u[n] * this.u[n] + this.v[n] * this.v[n];
+      if (s > m) m = s;
+    }
+    return Math.sqrt(m);
+  }
+  allFinite() {
+    const arrs = [this.u, this.v, this.dr, this.dg, this.db];
+    for (const a of arrs) for (let n = 0; n < a.length; n++) if (!Number.isFinite(a[n])) return false;
+    return true;
+  }
+  maxDivergence() {
+    const w = this.w, h = this.h, W = this.W;
+    let m = 0;
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        const d = Math.abs(0.5 * (this.u[id + 1] - this.u[id - 1] + this.v[id + W] - this.v[id - W]));
+        if (d > m) m = d;
+      }
+    }
+    return m;
+  }
+  // Bilinear-sample a field array at fractional cell coords.
+  static sample(arr, W, fx, fy) {
+    const i0 = Math.floor(fx), j0 = Math.floor(fy);
+    const s1 = fx - i0, s0 = 1 - s1, t1 = fy - j0, t0 = 1 - t1;
+    const a = j0 * W + i0;
+    return s0 * (t0 * arr[a] + t1 * arr[a + W]) + s1 * (t0 * arr[a + 1] + t1 * arr[a + W + 1]);
+  }
+  // Copy fields from another FluidSim, resampling to this grid (quality changes).
+  adoptFrom(other) {
+    const fields = ['u', 'v', 'dr', 'dg', 'db'];
+    for (const f of fields) {
+      const src = other[f], dst = this[f];
+      for (let j = 1; j <= this.h; j++) {
+        const fy = 1 + (j - 1) * (other.h - 1) / Math.max(1, this.h - 1);
+        for (let i = 1; i <= this.w; i++) {
+          const fx = 1 + (i - 1) * (other.w - 1) / Math.max(1, this.w - 1);
+          dst[this.idx(i, j)] = FluidSim.sample(src, other.W, fx, fy);
+        }
+      }
+      this.setBnd(f === 'u' ? 1 : f === 'v' ? 2 : 0, dst);
+    }
+  }
+}
+/*__SOLVER_CORE_END__*/
+
+// ---------------- App ----------------
+(function () {
+  const canvas = document.getElementById('view');
+  const ctx = canvas.getContext('2d');
+  const stage = document.getElementById('stage');
+  const hint = document.getElementById('hint');
+  const fpsEl = document.getElementById('fps');
+
+  const PALETTES = [
+    { name: 'Jade Current', bg: '#04100d', colors: [[0.16, 0.95, 0.62], [0.08, 0.55, 0.72], [0.82, 0.95, 0.88]] },
+    { name: 'Ember Smoke',  bg: '#0e0705', colors: [[1.05, 0.52, 0.12], [0.85, 0.22, 0.08], [0.42, 0.36, 0.32]] },
+    { name: 'Ultraviolet',  bg: '#09040f', colors: [[0.55, 0.25, 1.05], [1.0, 0.3, 0.78], [0.6, 0.85, 1.05]] },
+    { name: 'Deep Sea',     bg: '#020914', colors: [[0.12, 0.65, 1.05], [0.08, 0.32, 0.9], [0.78, 0.94, 1.0]] }
+  ];
+
+  // Settings (persisted)
+  let settings = { palette: 0, visc: 22, fade: 38, rain: false };
+  try {
+    const raw = localStorage.getItem('undertow-settings');
+    if (raw) { const p = JSON.parse(raw); if (p && typeof p === 'object') settings = Object.assign(settings, p); }
+  } catch (e) { /* storage unavailable */ }
+  function saveSettings() {
+    try { localStorage.setItem('undertow-settings', JSON.stringify(settings)); } catch (e) { /* ignore */ }
+  }
+
+  // Adaptive quality: grid widths, best -> leanest. Start mid (~144 wide).
+  const LEVELS = [192, 160, 144, 128, 112, 96, 80];
+  let level = 2;
+  let sim = null;
+  let simCanvas = document.createElement('canvas');
+  let simCtx = simCanvas.getContext('2d');
+  let imgData = null;
+
+  function gridHeight(wCells) {
+    const r = stage.getBoundingClientRect();
+    const aspect = (r.height > 0 && r.width > 0) ? r.height / r.width : 9 / 16;
+    return Math.max(36, Math.round(wCells * aspect));
+  }
+  function makeSim(wCells) {
+    const s = new FluidSim(wCells, gridHeight(wCells));
+    s.iter = wCells >= 160 ? 16 : 20;
+    s.vorticity = wCells >= 96 ? 0.32 : 0; // confinement only where fps allows
+    applySliders(s);
+    if (sim) s.adoptFrom(sim);
+    sim = s;
+    simCanvas.width = sim.w; simCanvas.height = sim.h;
+    imgData = simCtx.createImageData(sim.w, sim.h);
+  }
+  function applySliders(s) {
+    const vt = settings.visc / 100;              // 0 water .. 1 honey
+    s.velDiss = 0.9995 - vt * 0.028;             // honey bleeds momentum faster
+    s.smoothPasses = vt > 0.66 ? 2 : vt > 0.33 ? 1 : 0;
+    const ft = settings.fade / 100;              // 0 linger .. 1 vanish
+    s.dyeDiss = 0.9993 - ft * 0.042;
+  }
+
+  function resize() {
+    const r = stage.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(2, Math.round(r.width * dpr));
+    canvas.height = Math.max(2, Math.round(r.height * dpr));
+    if (!sim) makeSim(LEVELS[level]);
+    else if (Math.abs(sim.h - gridHeight(sim.w)) > 6) makeSim(sim.w);
+  }
+  window.addEventListener('resize', resize);
+
+  // Colour cycling: drift slowly through the palette so strokes marble.
+  let colorPhase = Math.random() * 10;
+  function dyeColor(strength) {
+    const cols = PALETTES[settings.palette].colors;
+    const t = colorPhase % cols.length;
+    const a = cols[Math.floor(t)], b = cols[(Math.floor(t) + 1) % cols.length];
+    const f = t - Math.floor(t);
+    return [
+      (a[0] + (b[0] - a[0]) * f) * strength,
+      (a[1] + (b[1] - a[1]) * f) * strength,
+      (a[2] + (b[2] - a[2]) * f) * strength
+    ];
+  }
+
+  // ---- Pointer interaction: stir strokes + hold-for-geyser ----
+  const pointers = new Map(); // id -> {x,y,lx,ly,downAt,moved}
+  let interacted = false;
+  function toSim(e) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - r.left) / r.width * sim.w,
+      y: (e.clientY - r.top) / r.height * sim.h,
+      px: e.clientX - r.left, py: e.clientY - r.top, rw: r.width
+    };
+  }
+  canvas.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    canvas.setPointerCapture(e.pointerId);
+    const p = toSim(e);
+    pointers.set(e.pointerId, { x: p.x, y: p.y, lx: p.x, ly: p.y, downAt: performance.now(), moved: false, px: p.px, py: p.py });
+    if (!interacted) { interacted = true; setTimeout(function () { hint.classList.add('gone'); }, 600); }
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    const rec = pointers.get(e.pointerId);
+    if (!rec) return;
+    const p = toSim(e);
+    const dxPx = p.px - rec.px, dyPx = p.py - rec.py;
+    if (dxPx * dxPx + dyPx * dyPx > 64) rec.moved = true;
+    rec.x = p.x; rec.y = p.y; rec.px = p.px; rec.py = p.py;
+  });
+  function endPointer(e) { pointers.delete(e.pointerId); }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  function stroke(rec) {
+    let dx = rec.x - rec.lx, dy = rec.y - rec.ly;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < 0.01) return;
+    const speed = dist; // cells per frame
+    const radius = Math.min(6.5, 2.3 + speed * 0.16);
+    const steps = Math.max(1, Math.min(10, Math.ceil(dist / 1.6)));
+    const fx = dx * 0.5, fy = dy * 0.5;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      sim.splat(rec.lx + dx * t, rec.ly + dy * t, fx, fy, radius, dyeColor(0.34));
+    }
+    rec.lx = rec.x; rec.ly = rec.y;
+  }
+
+  // ---- Ambient life: two slow plumes keep the first frame moving ----
+  const plumes = [
+    { fx: 0.30, phase: 0.0 },
+    { fx: 0.68, phase: 2.4 }
+  ];
+  let elapsed = 0;
+  function runPlumes(dt) {
+    for (const pl of plumes) {
+      const breathe = 0.55 + 0.45 * Math.sin(elapsed * 0.6 + pl.phase);
+      const wander = Math.sin(elapsed * 0.23 + pl.phase * 1.7) * sim.w * 0.03;
+      const x = pl.fx * sim.w + wander, y = sim.h - 1.5;
+      sim.splat(x, y, Math.sin(elapsed * 0.4 + pl.phase) * 0.05, -(0.55 + 0.75 * breathe), 3.2, dyeColor(0.16 + 0.13 * breathe));
+    }
+  }
+  function runRain() {
+    for (let k = 0; k < 5; k++) {
+      const x = 1 + Math.random() * (sim.w - 2);
+      sim.splat(x, 1.5, (Math.random() - 0.5) * 0.2, 2.4 + Math.random() * 1.2, 1.6, dyeColor(0.4));
+    }
+  }
+  function runGeysers(now) {
+    for (const rec of pointers.values()) {
+      if (!rec.moved && now - rec.downAt > 180) {
+        sim.splat(rec.x, rec.y, 0, -1.7, 4.2, dyeColor(0.5));
+        sim.splat(rec.x, rec.y + 2.5, (Math.random() - 0.5) * 0.3, -0.8, 3.0, dyeColor(0.25));
+      }
+    }
+  }
+
+  // ---- Rendering: dye -> low-res ImageData -> glowing upscale ----
+  function paintSimCanvas() {
+    const w = sim.w, h = sim.h, W = sim.W;
+    const data = imgData.data;
+    const dr = sim.dr, dg = sim.dg, db = sim.db;
+    let p = 0;
+    for (let j = 1; j <= h; j++) {
+      const row = j * W;
+      for (let i = 1; i <= w; i++) {
+        const id = row + i;
+        const r = dr[id], g = dg[id], b = db[id];
+        data[p]     = 255 * (1 - Math.exp(-r * 2.3));
+        data[p + 1] = 255 * (1 - Math.exp(-g * 2.3));
+        data[p + 2] = 255 * (1 - Math.exp(-b * 2.3));
+        data[p + 3] = 255;
+        p += 4;
+      }
+    }
+    simCtx.putImageData(imgData, 0, 0);
+  }
+  function renderTo(target, tw, th) {
+    paintSimCanvas();
+    target.fillStyle = PALETTES[settings.palette].bg;
+    target.fillRect(0, 0, tw, th);
+    target.globalCompositeOperation = 'source-over';
+    target.imageSmoothingEnabled = true;
+    target.globalAlpha = 1;
+    target.drawImage(simCanvas, 0, 0, tw, th);
+    // Glow pass: additive re-draw blooms the bright dye.
+    target.globalCompositeOperation = 'lighter';
+    target.globalAlpha = 0.38;
+    target.drawImage(simCanvas, 0, 0, tw, th);
+    target.globalAlpha = 1;
+    target.globalCompositeOperation = 'source-over';
+  }
+
+  // ---- Controls ----
+  const palWrap = document.getElementById('palettes');
+  PALETTES.forEach(function (pal, i) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pal' + (i === settings.palette ? ' on' : '');
+    b.title = pal.name;
+    b.setAttribute('aria-label', pal.name);
+    b.style.background = 'conic-gradient(from 40deg, rgb(' +
+      Math.round(pal.colors[0][0] * 255) + ',' + Math.round(pal.colors[0][1] * 255) + ',' + Math.round(pal.colors[0][2] * 255) + '), rgb(' +
+      Math.round(pal.colors[1][0] * 255) + ',' + Math.round(pal.colors[1][1] * 255) + ',' + Math.round(pal.colors[1][2] * 255) + '), rgb(' +
+      Math.round(pal.colors[2][0] * 255) + ',' + Math.round(pal.colors[2][1] * 255) + ',' + Math.round(pal.colors[2][2] * 255) + '))';
+    b.addEventListener('click', function () {
+      settings.palette = i; saveSettings();
+      document.body.style.background = pal.bg;
+      palWrap.querySelectorAll('.pal').forEach(function (el, j) { el.classList.toggle('on', j === i); });
+    });
+    palWrap.appendChild(b);
+  });
+  document.body.style.background = PALETTES[settings.palette].bg;
+
+  let paused = false;
+  const btnRain = document.getElementById('btnRain');
+  const btnPause = document.getElementById('btnPause');
+  btnRain.classList.toggle('on', !!settings.rain);
+  document.getElementById('btnPulse').addEventListener('click', function () {
+    if (!sim) return;
+    sim.radialBurst(sim.w / 2, sim.h / 2, 3.4, Math.min(sim.w, sim.h) * 0.46, dyeColor(0.8));
+  });
+  btnRain.addEventListener('click', function () {
+    settings.rain = !settings.rain; saveSettings();
+    btnRain.classList.toggle('on', settings.rain);
+  });
+  btnPause.addEventListener('click', function () {
+    paused = !paused;
+    btnPause.textContent = paused ? 'Play' : 'Pause';
+    btnPause.classList.toggle('on', paused);
+  });
+  document.getElementById('btnClear').addEventListener('click', function () { if (sim) sim.clearAll(); });
+  document.getElementById('btnExport').addEventListener('click', function () {
+    if (!sim) return;
+    const out = document.createElement('canvas');
+    out.width = canvas.width; out.height = canvas.height;
+    renderTo(out.getContext('2d'), out.width, out.height);
+    if (out.toBlob) {
+      out.toBlob(function (blob) {
+        if (!blob) return;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'undertow.png';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+      }, 'image/png');
+    }
+  });
+  const viscEl = document.getElementById('visc');
+  const fadeEl = document.getElementById('fade');
+  viscEl.value = settings.visc; fadeEl.value = settings.fade;
+  viscEl.addEventListener('input', function () { settings.visc = +viscEl.value; saveSettings(); if (sim) applySliders(sim); });
+  fadeEl.addEventListener('input', function () { settings.fade = +fadeEl.value; saveSettings(); if (sim) applySliders(sim); });
+
+  // ---- Main loop: fixed-step solver, adaptive quality ----
+  resize();
+  // Seed an opening swirl so the very first seconds already curl.
+  sim.radialBurst(sim.w * 0.5, sim.h * 0.55, 1.6, Math.min(sim.w, sim.h) * 0.3, dyeColor(0.7));
+  sim.splat(sim.w * 0.3, sim.h * 0.9, 0.4, -1.2, 5, dyeColor(0.8));
+  sim.splat(sim.w * 0.68, sim.h * 0.9, -0.4, -1.2, 5, dyeColor(0.8));
+
+  let last = performance.now(), emaMs = 16, frames = 0;
+  const STEP = 1 / 60;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    let ms = now - last; last = now;
+    if (ms > 250) ms = 250;
+    emaMs = emaMs * 0.95 + ms * 0.05;
+    frames++;
+    if (frames % 30 === 0) fpsEl.textContent = Math.round(1000 / Math.max(1, emaMs)) + ' fps · ' + sim.w + '×' + sim.h;
+    // Adaptive quality: re-evaluate every ~90 frames.
+    if (frames % 90 === 0) {
+      if (emaMs > 19.5 && level < LEVELS.length - 1) { level++; makeSim(LEVELS[level]); }
+      else if (emaMs < 11.5 && level > 0) { level--; makeSim(LEVELS[level]); }
+    }
+    if (!paused) {
+      elapsed += STEP;
+      colorPhase += STEP * 0.22;
+      runPlumes(STEP);
+      if (settings.rain) runRain();
+      for (const rec of pointers.values()) stroke(rec);
+      runGeysers(now);
+      // Two solver substeps of half dt = smoother large-scale motion, still stable.
+      sim.step(STEP);
+    }
+    renderTo(ctx, canvas.width, canvas.height);
+  }
+  requestAnimationFrame(frame);
+  setTimeout(function () { hint.classList.add('gone'); }, 7000);
+})();
+</script>
+</body>
+</html>
